@@ -16,6 +16,7 @@ export default defineConfig(() => {
       VitePWA({
         registerType: 'autoUpdate',
         injectRegister: false,
+        includeManifestIcons: false,
         manifest: {
           id: '/',
           name: 'Super Voyager - Exploring Beyond the Limits',
@@ -50,7 +51,12 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,pdf,woff,woff2}'],
-          globIgnores: ['**/pwa-*.png', '**/apple-touch-icon.png'],
+          globIgnores: [
+            '**/pwa-*.png',
+            '**/apple-touch-icon.png',
+            '**/Screenshot_*.png',
+            '**/google*.html',
+          ],
           maximumFileSizeToCacheInBytes: 15 * 1024 * 1024,
           cleanupOutdatedCaches: true,
           skipWaiting: true,
@@ -90,6 +96,26 @@ export default defineConfig(() => {
           enabled: false,
         },
       }),
+      // Ensures dist/index.html contains a single <link rel="manifest"> tag while keeping dev mode valid.
+      {
+        name: 'dedupe-manifest-link',
+        apply: 'build',
+        enforce: 'post',
+        generateBundle(_options, bundle): void {
+          const htmlAsset = bundle['index.html'];
+          if (htmlAsset && htmlAsset.type === 'asset' && typeof htmlAsset.source === 'string') {
+            let seen = false;
+            htmlAsset.source = htmlAsset.source.replace(
+              /<link\b[^>]*\brel=["']manifest["'][^>]*>\s*/gi,
+              (match) => {
+                if (seen) return '';
+                seen = true;
+                return match;
+              }
+            );
+          }
+        },
+      },
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.

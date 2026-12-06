@@ -580,8 +580,10 @@ async function startServer() {
       const distPath = path.resolve(__dirname, "dist", "sw.js");
       if (fs.existsSync(distPath)) {
         res.status(200).send(fs.readFileSync(distPath, "utf-8"));
-        return;
+      } else {
+        res.status(404).send("Service worker not found in dist/");
       }
+      return;
     }
 
     // In dev mode, serve a self-contained Service Worker that clears old caches
@@ -682,6 +684,12 @@ self.addEventListener('fetch', (event) => {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, "dist");
+    const distIndexPath = path.join(distDir, "index.html");
+    if (!fs.existsSync(distIndexPath)) {
+      throw new Error(
+        "Production build not found at dist/index.html. Run 'npm run build' before starting in production mode."
+      );
+    }
     app.use(
       express.static(distDir, {
         setHeaders: (res, filePath) => {
@@ -701,7 +709,7 @@ self.addEventListener('fetch', (event) => {
       res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
       res.setHeader("Pragma", "no-cache");
       res.setHeader("Expires", "0");
-      res.sendFile(path.join(distDir, "index.html"));
+      res.sendFile(distIndexPath);
     });
   }
 
