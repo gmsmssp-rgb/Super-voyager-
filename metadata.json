@@ -1,0 +1,6 @@
+{
+  "name": "Super Voyager - Exploring Beyond the Limits",
+  "description": "SUPER VOYAGER — Exploring Beyond the Solar System SUPER VOYAGER is an ambitious conceptual space exploration mission designed to investigate the mysteries of interstellar space. With the goal of reaching one light-day from Earth within a proposed 25-year benchmark, the project explores an innovative architecture featuring an independent mothercraft and six specialised scientific probes.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
