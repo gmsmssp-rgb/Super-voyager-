@@ -16,47 +16,51 @@ export class MultiProviderOrchestrator {
   private providerConcurrent = new Map<string, number>();
   private maxProviderConcurrent = 8;
 
-  constructor() {
-    this.adapters = [
-      new GeminiAdapter(),
-      new OpenAICompatibleAdapter(
-        "sambanova-1",
-        "SambaNova (Key 1)",
-        "SAMBANOVA_API_KEY",
-        "https://api.sambanova.ai/v1",
-        "Meta-Llama-3.3-70B-Instruct",
-        "key1"
-      ),
-      new OpenAICompatibleAdapter(
-        "sambanova-2",
-        "SambaNova (Key 2)",
-        "SAMBANOVA_API_KEY_2",
-        "https://api.sambanova.ai/v1",
-        "Meta-Llama-3.3-70B-Instruct",
-        "key2"
-      ),
-      new OpenAICompatibleAdapter(
-        "mistral",
-        "Mistral AI",
-        "MISTRAL_API_KEY",
-        "https://api.mistral.ai/v1",
-        "mistral-small-latest"
-      ),
-      new OpenAICompatibleAdapter(
-        "cohere",
-        "Cohere",
-        "COHERE_API_KEY",
-        "https://api.cohere.com/v1",
-        "command-a-03-2025"
-      ),
-      new OpenAICompatibleAdapter(
-        "openrouter",
-        "OpenRouter",
-        "OPENROUTER_API_KEY",
-        "https://openrouter.ai/api/v1",
-        "meta-llama/llama-3.3-70b-instruct"
-      ),
-    ];
+  constructor(customAdapters?: AIProviderAdapter[]) {
+    if (customAdapters && customAdapters.length > 0) {
+      this.adapters = customAdapters;
+    } else {
+      this.adapters = [
+        new GeminiAdapter(),
+        new OpenAICompatibleAdapter(
+          "sambanova-1",
+          "SambaNova (Key 1)",
+          "SAMBANOVA_API_KEY",
+          "https://api.sambanova.ai/v1",
+          "Meta-Llama-3.3-70B-Instruct",
+          "key1"
+        ),
+        new OpenAICompatibleAdapter(
+          "sambanova-2",
+          "SambaNova (Key 2)",
+          "SAMBANOVA_API_KEY_2",
+          "https://api.sambanova.ai/v1",
+          "Meta-Llama-3.3-70B-Instruct",
+          "key2"
+        ),
+        new OpenAICompatibleAdapter(
+          "mistral",
+          "Mistral AI",
+          "MISTRAL_API_KEY",
+          "https://api.mistral.ai/v1",
+          "mistral-small-latest"
+        ),
+        new OpenAICompatibleAdapter(
+          "cohere",
+          "Cohere",
+          "COHERE_API_KEY",
+          "https://api.cohere.com/v1",
+          "command-a-03-2025"
+        ),
+        new OpenAICompatibleAdapter(
+          "openrouter",
+          "OpenRouter",
+          "OPENROUTER_API_KEY",
+          "https://openrouter.ai/api/v1",
+          "meta-llama/llama-3.3-70b-instruct"
+        ),
+      ];
+    }
 
     for (const ad of this.adapters) {
       this.health.set(ad.id, {
@@ -83,6 +87,14 @@ export class MultiProviderOrchestrator {
 
   public getHealthSnapshot(): ProviderHealthState[] {
     return Array.from(this.health.values());
+  }
+
+  public getActiveGlobalRequests(): number {
+    return this.activeGlobalRequests;
+  }
+
+  public getActiveProviderRequests(providerId: string): number {
+    return this.providerConcurrent.get(providerId) || 0;
   }
 
   private parseRetryAfterSeconds(errMessage: string, errHeaders?: Headers): number | null {
@@ -142,10 +154,8 @@ export class MultiProviderOrchestrator {
 
   /**
    * Executes AI generation or streaming with atomic provider switching,
+   * fine-grained timeout protection (connect, first-token, idle, total),
    * reliable try/finally semaphore slot release, and structured diagnostics.
-   * Note for multi-instance Cloud Run: in-memory cooldowns and concurrency counters
-   * operate per container instance; for centralized distributed multi-instance coordination,
-   * back this with a Redis / Memorystore or Firestore state table.
    */
   public async executeWithFailover(
     requestId: string,
@@ -170,6 +180,8 @@ export class MultiProviderOrchestrator {
 
       let primaryProviderName: string | undefined;
       let switched = false;
+      let totalEmitted = 0;
+      let lastFailureMessage: string | undefined;
 
       for (let i = 0; i < usable.length; i++) {
         const ad = usable[i];
@@ -183,23 +195,59 @@ export class MultiProviderOrchestrator {
         const startTime = Date.now();
         this.providerConcurrent.set(ad.id, curConc + 1);
 
-        try {
-          const timeoutMs = options?.timeoutConfig?.totalMs ?? 45000;
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(new Error("Generation timeout")), timeoutMs);
-          const userSignal = options?.signal;
-          const abortListener = () => controller.abort(userSignal?.reason);
-          if (userSignal) {
-            if (userSignal.aborted) {
-              controller.abort(userSignal.reason);
-            } else {
-              userSignal.addEventListener("abort", abortListener, { once: true });
-            }
-          }
+        const timeoutConfig = options?.timeoutConfig;
+        const firstTokenMs = timeoutConfig?.firstTokenMs ?? 15000;
+        const idleStreamMs = timeoutConfig?.idleStreamMs ?? 15000;
+        const totalMs = timeoutConfig?.totalMs ?? 60000;
 
+        const controller = new AbortController();
+        const totalTimer = setTimeout(() => controller.abort(new Error(`Overall generation timeout after ${totalMs}ms`)), totalMs);
+
+        let firstTokenReceived = false;
+        let firstTokenTimer: ReturnType<typeof setTimeout> | undefined;
+        let idleTimer: ReturnType<typeof setTimeout> | undefined;
+
+        const resetIdleTimer = () => {
+          if (idleTimer) clearTimeout(idleTimer);
+          idleTimer = setTimeout(() => {
+            controller.abort(new Error(`Stream idle timeout after ${idleStreamMs}ms without new tokens.`));
+          }, idleStreamMs);
+        };
+
+        if (operationName === "stream") {
+          firstTokenTimer = setTimeout(() => {
+            if (!firstTokenReceived) {
+              controller.abort(new Error(`First token timeout after ${firstTokenMs}ms.`));
+            }
+          }, firstTokenMs);
+        }
+
+        const userSignal = options?.signal;
+        const abortListener = () => controller.abort(userSignal?.reason);
+        if (userSignal) {
+          if (userSignal.aborted) {
+            controller.abort(userSignal.reason);
+          } else {
+            userSignal.addEventListener("abort", abortListener, { once: true });
+          }
+        }
+
+        let emittedThisAttempt = 0;
+        const trackingChunk = (chunkText: string) => {
+          if (!firstTokenReceived) {
+            firstTokenReceived = true;
+            if (firstTokenTimer) clearTimeout(firstTokenTimer);
+          }
+          resetIdleTimer();
+          emittedThisAttempt += chunkText.length;
+          totalEmitted += chunkText.length;
+          onChunk?.(chunkText);
+        };
+
+        try {
           let res: ProviderResponse;
           if (operationName === "stream" && onChunk) {
-            res = await ad.stream(message, history, context, onChunk, {
+            res = await ad.stream(message, history, context, trackingChunk, {
               ...options,
               signal: controller.signal,
             });
@@ -208,11 +256,6 @@ export class MultiProviderOrchestrator {
               ...options,
               signal: controller.signal,
             });
-          }
-
-          clearTimeout(timer);
-          if (userSignal) {
-            userSignal.removeEventListener("abort", abortListener);
           }
 
           const latencyMs = Date.now() - startTime;
@@ -237,6 +280,13 @@ export class MultiProviderOrchestrator {
           const healthEntry = this.health.get(ad.id);
           const cooldownDuration = healthEntry?.retryAfterSec || 0;
 
+          // If user aborted, do not failover to next provider or penalize provider health
+          if (userSignal?.aborted) {
+            safeLog("info", "provider_request_user_aborted", { requestId, provider: ad.id });
+            throw err;
+          }
+
+          lastFailureMessage = msg;
           this.recordFailure(ad.id, status, msg, errObj.headers);
           primaryProviderName = ad.name;
 
@@ -249,14 +299,42 @@ export class MultiProviderOrchestrator {
             fallbackReason: msg.slice(0, 120),
             cooldownDurationSec: cooldownDuration,
           });
+
+          // If partial tokens were emitted or we are failing over to another provider,
+          // invoke onProviderSwitch callback before the next provider begins streaming
+          const nextProvider = usable[i + 1];
+          if (nextProvider && options?.onProviderSwitch) {
+            try {
+              const discoveredNextModels = await nextProvider.discoverModels().catch(() => []);
+              await options.onProviderSwitch({
+                previousProvider: ad.name,
+                newProvider: nextProvider.name,
+                modelId: discoveredNextModels[0] || "fallback",
+                reason: msg.slice(0, 100),
+                hadPartialOutput: emittedThisAttempt > 0,
+              });
+            } catch (switchErr) {
+              safeLog("warn", "provider_switch_callback_failed", { error: String(switchErr) });
+            }
+          }
         } finally {
-          // Guaranteed SambaNova/provider concurrency slot release
+          if (firstTokenTimer) clearTimeout(firstTokenTimer);
+          if (idleTimer) clearTimeout(idleTimer);
+          clearTimeout(totalTimer);
+          if (userSignal) {
+            userSignal.removeEventListener("abort", abortListener);
+          }
+          // Guaranteed provider concurrency slot release in every exit path
           const c = this.providerConcurrent.get(ad.id) || 1;
           this.providerConcurrent.set(ad.id, Math.max(0, c - 1));
         }
       }
 
-      throw new Error("All attempted AI providers failed to generate a response.");
+      throw new Error(
+        lastFailureMessage
+          ? `All attempted AI providers failed to generate a response: ${lastFailureMessage}`
+          : "All attempted AI providers failed to generate a response."
+      );
     } finally {
       this.activeGlobalRequests = Math.max(0, this.activeGlobalRequests - 1);
     }

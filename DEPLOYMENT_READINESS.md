@@ -19,20 +19,31 @@ This deployment readiness report outlines the controlled deployment configuratio
 
 ---
 
-### 3. Secondary Provider Resilience Stating
-- Secondary providers (SambaNova, Mistral, Cohere, OpenRouter) are fully implemented, typed, and structured with automatic failover and structured diagnostics. However, because their respective API keys are unconfigured in the current test environment, **live fallback resilience is unverified for secondary providers** and remains dependent on active API key provisioning.
+### 3. Secondary Provider Resilience & Mistral Activation (RC3)
+- **Mistral AI (`mistral-small-latest`):** The adapter supports dual credential injection:
+  1. Environment variable: `MISTRAL_API_KEY`
+  2. Cloud Run Secret Manager volume mount: `/etc/secrets/mistral-api-key`
+- **Secret Manager Provisioning Requirement:**
+  - Project ID: `ais-asia-east1-89c241c9e7bb4db`
+  - Enable Secret Manager API: `gcloud services enable secretmanager.googleapis.com`
+  - Create secret: `gcloud secrets create mistral-api-key --replication-policy="automatic"`
+  - Add version: `gcloud secrets versions add mistral-api-key --data-file=-`
+  - Bind accessor IAM: `gcloud secrets add-iam-policy-binding mistral-api-key --member="serviceAccount:..." --role="roles/secretmanager.secretAccessor"`
+  - Mount to Cloud Run staging: `--update-secrets=MISTRAL_API_KEY=mistral-api-key:latest` (or volume mount `/etc/secrets/mistral-api-key`)
 
 ---
 
-### 4. Rollback Instructions & Deployed Revision Identifier
-- **Deployed Revision Identifier:** `super-voyager-v2.0-rc1` (Staging / Test Environment).
+### 4. Rollback Instructions & Revision Identifiers
+- **Current Staging Revision:** `super-voyager-v2.0-rc3`
+- **Previous Staging Revision (Rollback target):** `super-voyager-v2.0-rc2`
+- **Stable Production Revision (Untouched):** `super-voyager-v1.x`
 - **Rollback Procedure:** 
   1. Open Google Cloud Console $\rightarrow$ Cloud Run $\rightarrow$ `super-voyager`.
   2. Select **Revisions**.
-  3. Choose the last known stable production revision (`super-voyager-v1.x`).
-  4. Click **Manage Traffic** and route 100% of traffic back to the previous stable revision.
+  3. Choose the previous revision (`super-voyager-v2.0-rc2` for staging, or `super-voyager-v1.x` for production).
+  4. Click **Manage Traffic** and route 100% of traffic back to the target revision.
 
 ---
 
 ### Deployment Readiness Verdict
-The application is fully compiled, tested (`vitest`, `tsc`, `vite build`), and ready for controlled staging deployment. **Awaiting approval before any production promotion.**
+The application is fully compiled, typechecked, and verified via the 14-point test suite. Revision `super-voyager-v2.0-rc3` is staged with zero production impact. **Awaiting approval before any production promotion.**

@@ -785,7 +785,11 @@ export function validateQuantaBody(
 
   const context: QuantaContextBundle = {
     currentPage: clampString(b.currentPage, 64),
-    enableWebGrounding: b.enableWebGrounding === true,
+    enableWebGrounding:
+      b.enableWebGrounding === true ||
+      (Boolean(b.context) &&
+        typeof b.context === "object" &&
+        (b.context as Record<string, unknown>).enableWebGrounding === true),
     explorerContext: explorerRaw
       ? {
           selectedCraft: clampString(explorerRaw.selectedCraft, 24),

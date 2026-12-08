@@ -1,3 +1,4 @@
+import fs from "fs";
 import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 import { buildQuantaSystemInstruction } from "../quantaKnowledge.ts";
 import type { QuantaContextBundle } from "../quantaKnowledge.ts";
@@ -87,11 +88,12 @@ export class GeminiAdapter implements AIProviderAdapter {
         const data = (await res.json().catch(() => ({}))) as {
           models?: Array<{ name?: string }>;
         };
-        return (data.models || [])
+        const valid = (data.models || [])
           .map((m) => m.name?.replace(/^models\//, ""))
-          .filter((n): n is string => Boolean(n && n.includes("hydrogen")));
+          .filter((n): n is string => Boolean(n && n.includes("3.5-flash-lite")));
+        return valid.length > 0 ? valid : ["gemini-3.5-flash-lite"];
       },
-      ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.1-flash-lite"]
+      ["gemini-3.5-flash-lite"]
     );
   }
 
@@ -107,7 +109,7 @@ export class GeminiAdapter implements AIProviderAdapter {
       httpOptions: { headers: { "User-Agent": "aistudio-build" } },
     });
     const models = await this.discoverModels();
-    const modelId = models[0] || "gemini-4-hydrogen";
+    const modelId = models[0] || "gemini-3.5-flash-lite";
 
     const systemInstruction = buildQuantaSystemInstruction(context);
     const chatHistory = history.map((turn) => ({
@@ -156,7 +158,7 @@ export class GeminiAdapter implements AIProviderAdapter {
       httpOptions: { headers: { "User-Agent": "aistudio-build" } },
     });
     const models = await this.discoverModels();
-    const modelId = models[0] || "gemini-4-hydrogen";
+    const modelId = models[0] || "gemini-3.5-flash-lite";
 
     const systemInstruction = buildQuantaSystemInstruction(context);
     const chatHistory = history.map((turn) => ({
@@ -224,16 +226,40 @@ export class OpenAICompatibleAdapter implements AIProviderAdapter {
     this.keyId = keyId;
   }
 
+  public getApiKey(): string | undefined {
+    const envVal = process.env[this.apiKeyEnv]?.trim();
+    if (envVal) return envVal;
+
+    // Support Google Cloud Run Secret Manager volume mounts: /etc/secrets/<name>
+    const secretCandidates = [
+      `/etc/secrets/${this.apiKeyEnv}`,
+      `/etc/secrets/${this.apiKeyEnv.toLowerCase()}`,
+      `/etc/secrets/${this.apiKeyEnv.toLowerCase().replace(/_/g, "-")}`,
+      `/etc/secrets/${this.id}-api-key`,
+    ];
+    for (const p of secretCandidates) {
+      try {
+        if (fs.existsSync(p)) {
+          const val = fs.readFileSync(p, "utf-8").trim();
+          if (val) return val;
+        }
+      } catch {
+        // Continue
+      }
+    }
+    return undefined;
+  }
+
   isConfigured(): boolean {
-    const key = process.env[this.apiKeyEnv];
-    return Boolean(key && key.trim().length > 0);
+    const key = this.getApiKey();
+    return Boolean(key && key.length > 0);
   }
 
   async discoverModels(): Promise<string[]> {
     return discoverProviderModels(
       this.keyId ? `${this.id}:${this.keyId}` : this.id,
       async () => {
-        const key = process.env[this.apiKeyEnv]?.trim();
+        const key = this.getApiKey();
         if (!key) return [];
         const res = await fetch(`${this.baseUrl}/models`, {
           headers: { Authorization: `Bearer ${key}` },
@@ -266,7 +292,10 @@ export class OpenAICompatibleAdapter implements AIProviderAdapter {
     context: QuantaContextBundle,
     options?: ProviderRequestOptions
   ): Promise<ProviderResponse> {
-    const key = process.env[this.apiKeyEnv]!.trim();
+    const key = this.getApiKey();
+    if (!key) {
+      throw new Error(`${this.name} API key is not configured.`);
+    }
     const models = await this.discoverModels();
     const modelId = models[0] || this.defaultModel;
 
@@ -313,7 +342,10 @@ export class OpenAICompatibleAdapter implements AIProviderAdapter {
     onChunk: (text: string) => void,
     options?: ProviderRequestOptions
   ): Promise<ProviderResponse> {
-    const key = process.env[this.apiKeyEnv]!.trim();
+    const key = this.getApiKey();
+    if (!key) {
+      throw new Error(`${this.name} API key is not configured.`);
+    }
     const models = await this.discoverModels();
     const modelId = models[0] || this.defaultModel;
 

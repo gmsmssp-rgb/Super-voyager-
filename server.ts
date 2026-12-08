@@ -512,16 +512,13 @@ async function startServer() {
             {
               signal: reqAbort.signal,
               enableWebGrounding: context.enableWebGrounding,
+              onProviderSwitch: async (switchInfo) => {
+                if (clientDisconnected || res.writableEnded) return;
+                emittedLen = 0;
+                writeSseEvent("provider_switch", switchInfo);
+              },
             }
           );
-
-          if (result.switched) {
-            writeSseEvent("provider_switch", {
-              previousProvider: result.previousProvider || "Primary",
-              newProvider: result.response.providerMeta.providerName,
-              model: result.response.providerMeta.modelId,
-            });
-          }
 
           if (clientDisconnected) {
             safeLog("info", "quanta_stream_aborted", { client: clientHash, requestId });

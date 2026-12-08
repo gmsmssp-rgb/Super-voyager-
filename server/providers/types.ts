@@ -5,9 +5,18 @@ export interface ChatTurn {
   text: string;
 }
 
+export interface ProviderSwitchInfo {
+  previousProvider: string;
+  newProvider: string;
+  modelId: string;
+  reason?: string;
+  hadPartialOutput: boolean;
+}
+
 export interface ProviderRequestOptions {
   signal?: AbortSignal;
   enableWebGrounding?: boolean;
+  onProviderSwitch?: (switchInfo: ProviderSwitchInfo) => Promise<void> | void;
   timeoutConfig?: {
     connectMs?: number;
     firstTokenMs?: number;

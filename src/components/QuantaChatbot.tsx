@@ -55,6 +55,10 @@ interface ChatMessage {
   followUps?: string[];
   groundingSources?: GroundingSource[];
   sourceMode?: 'corpus_only' | 'corpus_plus_web';
+  providerMeta?: {
+    providerName: string;
+    modelId: string;
+  };
 }
 
 interface LauncherPos {
@@ -683,6 +687,10 @@ export const QuantaChatbot: React.FC<QuantaChatbotProps> = ({
               : undefined,
             sourceMode:
               data.sourceMode === 'corpus_plus_web' ? 'corpus_plus_web' : 'corpus_only',
+            providerMeta:
+              data.providerMeta && typeof data.providerMeta === 'object'
+                ? (data.providerMeta as { providerName: string; modelId: string })
+                : undefined,
           };
           setMessages((prev) => [...prev, modelMsg]);
           return;
@@ -774,6 +782,10 @@ export const QuantaChatbot: React.FC<QuantaChatbotProps> = ({
                     payload.sourceMode === 'corpus_plus_web'
                       ? 'corpus_plus_web'
                       : 'corpus_only',
+                  providerMeta:
+                    payload.providerMeta && typeof payload.providerMeta === 'object'
+                      ? (payload.providerMeta as { providerName: string; modelId: string })
+                      : undefined,
                 });
               } else if (currentEvent === 'error') {
                 if (
@@ -1191,17 +1203,24 @@ export const QuantaChatbot: React.FC<QuantaChatbotProps> = ({
                     <span className="flex items-center gap-1.5">
                       <span>{isUser ? 'Visitor' : 'QUANTA · SV-001A'}</span>
                       {!isUser && msg.id !== 'welcome' && (
-                        <span
-                          className={`border px-1.5 py-0.5 text-[9px] ${
-                            msg.sourceMode === 'corpus_plus_web'
-                              ? 'border-[#73D99F]/40 text-[#73D99F]'
-                              : 'border-[#55C8F2]/25 text-[#55C8F2]'
-                          }`}
-                        >
-                          {msg.sourceMode === 'corpus_plus_web'
-                            ? 'Corpus + Web'
-                            : 'Corpus'}
-                        </span>
+                        <>
+                          <span
+                            className={`border px-1.5 py-0.5 text-[9px] ${
+                              msg.sourceMode === 'corpus_plus_web'
+                                ? 'border-[#73D99F]/40 text-[#73D99F]'
+                                : 'border-[#55C8F2]/25 text-[#55C8F2]'
+                            }`}
+                          >
+                            {msg.sourceMode === 'corpus_plus_web'
+                              ? 'Corpus + Web'
+                              : 'Corpus'}
+                          </span>
+                          {msg.providerMeta && (
+                            <span className="border border-[#55C8F2]/20 px-1.5 py-0.5 text-[9px] text-[#B8C6D5]/80">
+                              {msg.providerMeta.providerName.replace(/\s*\([^)]*\)/, '')} · {msg.providerMeta.modelId.replace(/^models\//, '')}
+                            </span>
+                          )}
+                        </>
                       )}
                     </span>
 
