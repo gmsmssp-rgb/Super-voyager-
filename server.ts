@@ -1,29 +1,61 @@
 import "dotenv/config";
-import express from "express";
+import express, { type NextFunction, type Request, type Response } from "express";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 import { buildQuantaSystemInstruction } from "./server/quantaKnowledge.ts";
+import {
+  BoundedTtlCache,
+  DuplicateSubmissionGuard,
+  TimeoutError,
+  UpstreamQuotaGuard,
+  createOriginProtectionMiddleware,
+  createRateLimiter,
+  getClientIp,
+  hashClientId,
+  parseGeminiQuotaError,
+  redactSecrets,
+  resolveTrustProxySetting,
+  safeLog,
+  securityHeadersMiddleware,
+  validateQuantaBody,
+  validateTranscribeBody,
+  validateTtsBody,
+  validateVideoBody,
+  withTimeout,
+} from "./server/security.ts";
+import { globalOrchestrator } from "./server/providers/orchestrator.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 
-interface ChatTurn {
-  role: "user" | "model";
-  text: string;
+export interface GroundingSource {
+  title: string;
+  uri: string;
 }
 
-function getGeminiClient(): GoogleGenAI {
+let cachedAiClient: { key: string; client: GoogleGenAI } | null = null;
+let cachedBetaAiClient: { key: string; client: GoogleGenAI } | null = null;
+
+function requireGeminiApiKey(): string {
   const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
+  if (!apiKey || !apiKey.trim()) {
     throw new Error(
       "GEMINI_API_KEY is not configured. Please add your key in Settings > Secrets."
     );
   }
-  return new GoogleGenAI({
+  return apiKey.trim();
+}
+
+function getGeminiClient(): GoogleGenAI {
+  const apiKey = requireGeminiApiKey();
+  if (cachedAiClient && cachedAiClient.key === apiKey) {
+    return cachedAiClient.client;
+  }
+  const client = new GoogleGenAI({
     apiKey,
     httpOptions: {
       headers: {
@@ -31,16 +63,16 @@ function getGeminiClient(): GoogleGenAI {
       },
     },
   });
+  cachedAiClient = { key: apiKey, client };
+  return client;
 }
 
 function getGeminiBetaClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    throw new Error(
-      "GEMINI_API_KEY is not configured. Please add your key in Settings > Secrets."
-    );
+  const apiKey = requireGeminiApiKey();
+  if (cachedBetaAiClient && cachedBetaAiClient.key === apiKey) {
+    return cachedBetaAiClient.client;
   }
-  return new GoogleGenAI({
+  const client = new GoogleGenAI({
     apiKey,
     apiVersion: "v1beta",
     httpOptions: {
@@ -49,15 +81,32 @@ function getGeminiBetaClient(): GoogleGenAI {
       },
     },
   });
+  cachedBetaAiClient = { key: apiKey, client };
+  return client;
 }
 
 function formatGeminiError(
   err: unknown,
-  serviceLabel = "QUANTA"
-): { status: number; message: string } {
+  serviceLabel = "QUANTA",
+  options?: { enableWebGrounding?: boolean }
+): {
+  status: number;
+  message: string;
+  retryAfterSec?: number;
+  quotaKind?: "rpm_free_tier" | "grounding_quota" | "quota_exhausted";
+} {
+  if (err instanceof TimeoutError) {
+    return { status: 504, message: err.message };
+  }
   const raw = err instanceof Error ? err.message : String(err);
   if (raw.includes("GEMINI_API_KEY")) {
     return { status: 500, message: raw };
+  }
+  if (raw.includes("FAILED_PRECONDITION") || raw.includes("User location is not supported")) {
+    return {
+      status: 400,
+      message: `${serviceLabel}: The upstream Gemini API returned FAILED_PRECONDITION ("User location is not supported for the API use"). Please verify server deployment region or API eligibility.`,
+    };
   }
   if (
     raw.includes("403") ||
@@ -69,19 +118,54 @@ function formatGeminiError(
       message: `${serviceLabel}: Gemini API access was denied. Please verify your API key permissions.`,
     };
   }
-  if (raw.includes("429") || raw.includes("RESOURCE_EXHAUSTED")) {
+
+  const parsed = parseGeminiQuotaError(err);
+  if (parsed.isQuotaExhausted) {
+    const isFreeTierRpm =
+      Boolean(parsed.quotaId?.includes("FreeTier")) ||
+      Boolean(parsed.quotaId?.includes("RequestsPerMinute")) ||
+      parsed.retryAfterSec !== null;
+
+    if (options?.enableWebGrounding && !isFreeTierRpm) {
+      const waitSec = parsed.retryAfterSec ?? 60;
+      return {
+        status: 429,
+        retryAfterSec: waitSec,
+        quotaKind: "grounding_quota",
+        message:
+          "Web Search grounding quota is currently exhausted or unavailable for this Gemini API plan. Turn off 'Corpus + Web Search' to continue querying QUANTA from the SV-001A mission corpus.",
+      };
+    }
+
+    if (isFreeTierRpm) {
+      const waitSec = parsed.retryAfterSec ?? 45;
+      const limitLabel = parsed.quotaLimit ? ` (${parsed.quotaLimit} req/min on Free Tier)` : "";
+      return {
+        status: 429,
+        retryAfterSec: waitSec,
+        quotaKind: "rpm_free_tier",
+        message: `${serviceLabel} reached the Gemini API free-tier request limit${limitLabel}. Please wait ~${waitSec} seconds before retrying.`,
+      };
+    }
+
+    const waitSec = parsed.retryAfterSec ?? 60;
     return {
       status: 429,
-      message: `${serviceLabel} is experiencing high request volume (rate limit reached). Please wait a moment and try again.`,
+      retryAfterSec: waitSec,
+      quotaKind: "quota_exhausted",
+      message: `${serviceLabel}: Gemini API quota is temporarily exhausted. Please wait ~${waitSec} seconds or check your Gemini API plan and quota limits.`,
     };
   }
-  if (raw.includes("503") || raw.includes("UNAVAILABLE")) {
+
+  if (parsed.isUnavailable || raw.includes("503") || raw.includes("UNAVAILABLE")) {
     return {
       status: 503,
-      message: `${serviceLabel}: The Gemini model is temporarily experiencing high demand. Please retry in a few seconds.`,
+      retryAfterSec: 5,
+      message: `${serviceLabel}: The Gemini model is temporarily experiencing high demand. Please wait a few seconds and try again.`,
     };
   }
-  const safeSnippet = raw.replace(/AIza[0-9A-Za-z_-]{20,}/g, "[REDACTED]").slice(0, 240);
+
+  const safeSnippet = redactSecrets(raw).slice(0, 220);
   return {
     status: 500,
     message: safeSnippet
@@ -91,12 +175,17 @@ function formatGeminiError(
 }
 
 function isTransientError(err: unknown): boolean {
+  const parsed = parseGeminiQuotaError(err);
+  if (parsed.isQuotaExhausted) return false;
   const raw = err instanceof Error ? err.message : String(err);
+  if (raw.includes("429") || raw.includes("RESOURCE_EXHAUSTED")) return false;
   return (
+    parsed.isUnavailable ||
     raw.includes("503") ||
     raw.includes("UNAVAILABLE") ||
     raw.includes("ETIMEDOUT") ||
-    raw.includes("ECONNRESET")
+    raw.includes("ECONNRESET") ||
+    raw.includes("ENOTFOUND")
   );
 }
 
@@ -104,292 +193,579 @@ async function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-const ttsAudioCache = new Map<string, { audioBase64: string; mimeType: string }>();
+function extractFollowUps(rawText: string): { cleanText: string; followUps: string[] } {
+  const fullMatch = rawText.match(/<<<FOLLOWUPS>>>([\s\S]*?)<<<END_FOLLOWUPS>>>/i);
+  const partialMatch = fullMatch ? null : rawText.match(/<<<FOLLOWUPS>>>([\s\S]*)$/i);
+  const blockContent = fullMatch ? fullMatch[1] : partialMatch ? partialMatch[1] : "";
+
+  let cleanText = rawText;
+  if (fullMatch) {
+    cleanText = rawText.replace(/<<<FOLLOWUPS>>>[\s\S]*?<<<END_FOLLOWUPS>>>/i, "");
+  } else if (partialMatch) {
+    cleanText = rawText.replace(/<<<FOLLOWUPS>>>[\s\S]*$/i, "");
+  }
+  cleanText = cleanText.trim();
+
+  const followUps = blockContent
+    .split("\n")
+    .map((line) => line.replace(/^[\s\-*•\d.)]+/, "").trim())
+    .filter((line) => line.length >= 6 && line.length <= 160)
+    .slice(0, 3);
+
+  return { cleanText, followUps };
+}
+
+function extractGroundingSources(candidateContainer: unknown): GroundingSource[] {
+  const meta = (
+    candidateContainer as {
+      candidates?: Array<{
+        groundingMetadata?: {
+          groundingChunks?: Array<{ web?: { uri?: string; title?: string } }>;
+        };
+      }>;
+    }
+  )?.candidates?.[0]?.groundingMetadata;
+
+  if (!meta?.groundingChunks || !Array.isArray(meta.groundingChunks)) {
+    return [];
+  }
+
+  const seen = new Set<string>();
+  const sources: GroundingSource[] = [];
+  for (const chunk of meta.groundingChunks) {
+    const uri = chunk?.web?.uri;
+    if (typeof uri !== "string") continue;
+    if (!uri.startsWith("https://") && !uri.startsWith("http://")) continue;
+    if (seen.has(uri)) continue;
+    seen.add(uri);
+    const title =
+      typeof chunk?.web?.title === "string" && chunk.web.title.trim()
+        ? chunk.web.title.trim().slice(0, 120)
+        : uri.slice(0, 120);
+    sources.push({ title, uri });
+    if (sources.length >= 6) break;
+  }
+  return sources;
+}
+
+function sanitizeTextForSpeech(rawText: string): string {
+  return rawText
+    .replace(/<<<FOLLOWUPS>>>[\s\S]*?(?:<<<END_FOLLOWUPS>>>|$)/gi, "")
+    .replace(/```[\s\S]*?```/g, " Code or technical formula omitted for audio narration. ")
+    .replace(/\$\$[\s\S]*?\$\$/g, " mathematical formula ")
+    .replace(/\$([^$]+)\$/g, "$1")
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, "$1")
+    .replace(/^#{1,6}\s+/gm, "")
+    .replace(/[*_`>|]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 2600);
+}
+
+function jsonSyntaxErrorHandler(
+  err: unknown,
+  _req: Request,
+  res: Response,
+  next: NextFunction
+): void {
+  const anyErr = err as { type?: string; status?: number };
+  if (anyErr?.type === "entity.too.large" || anyErr?.status === 413) {
+    res.status(413).json({
+      error: "Request payload exceeds the maximum permitted size limit for this endpoint.",
+    });
+    return;
+  }
+  if (err instanceof SyntaxError && "body" in (err as object)) {
+    res.status(400).json({ error: "Malformed JSON request body." });
+    return;
+  }
+  next(err);
+}
+
+const ttsAudioCache = new BoundedTtlCache<{ audioBase64: string; mimeType: string }>(
+  24,
+  30 * 60 * 1000
+);
+const quantaAudioCache = new BoundedTtlCache<{ audioBase64: string; mimeType: string }>(
+  24,
+  30 * 60 * 1000
+);
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: "15mb" }));
+  /**
+   * Reverse-proxy topology:
+   * Defaults to "linklocal, uniquelocal" behind Cloud Run (K_SERVICE) and false locally,
+   * or honours TRUST_PROXY (never blindly set to `true`).
+   */
+  app.set("trust proxy", resolveTrustProxySetting());
+  app.use(securityHeadersMiddleware);
 
-  app.post("/api/quanta", async (req, res) => {
+  const originProtection = createOriginProtectionMiddleware(PORT);
+
+  const quantaLimiter = createRateLimiter({
+    bucketName: "QUANTA Assistant",
+    windowMs: 60_000,
+    maxRequests: 20,
+    hourlyQuota: 150,
+    maxClients: 5000,
+  });
+  const transcribeLimiter = createRateLimiter({
+    bucketName: "Voice Transcription",
+    windowMs: 60_000,
+    maxRequests: 12,
+    hourlyQuota: 60,
+    maxClients: 5000,
+  });
+  const ttsLimiter = createRateLimiter({
+    bucketName: "Speech Synthesis",
+    windowMs: 60_000,
+    maxRequests: 25,
+    hourlyQuota: 160,
+    maxClients: 5000,
+  });
+  const videoLimiter = createRateLimiter({
+    bucketName: "Documentary Video Studio",
+    windowMs: 60_000,
+    maxRequests: 4,
+    hourlyQuota: 15,
+    maxClients: 2000,
+  });
+
+  const duplicateGuard = new DuplicateSubmissionGuard(1500, 5000);
+  const upstreamQuotaGuard = new UpstreamQuotaGuard();
+
+  app.get("/api/health", (_req, res) => {
+    res.json({ ok: true, service: "super-voyager" });
+  });
+
+  // Audio transcription endpoint gets dedicated 8mb parser BEFORE the global 128kb limit
+  app.post(
+    "/api/transcribe",
+    originProtection,
+    express.json({ limit: "8mb" }),
+    jsonSyntaxErrorHandler,
+    transcribeLimiter,
+    async (req: Request, res: Response) => {
+      const clientHash = hashClientId(getClientIp(req));
+      const reqAbort = new AbortController();
+      res.on("close", () => {
+        if (!res.writableEnded) reqAbort.abort();
+      });
+      try {
+        const validation = validateTranscribeBody(req.body);
+        if (!validation.ok) {
+          res.status(400).json({ error: validation.error });
+          return;
+        }
+
+        const transcribeScope = "gemini-3.5-transcribe";
+        const activeCooldown = upstreamQuotaGuard.check(transcribeScope);
+        if (activeCooldown.blocked) {
+          res.setHeader("Retry-After", String(activeCooldown.retryAfterSec));
+          res.status(429).json({
+            error: activeCooldown.message,
+            retryAfterSec: activeCooldown.retryAfterSec,
+          });
+          return;
+        }
+
+        const ai = getGeminiBetaClient();
+        const interaction = await withTimeout(
+          (signal) =>
+            ai.interactions.create(
+              {
+                model: "gemini-3.5-transcribe",
+                input: [
+                  { type: "audio", data: validation.audioBase64, mime_type: validation.mimeType },
+                  { type: "text", text: "Transcribe this audio accurately." },
+                ],
+              },
+              { signal }
+            ),
+          35_000,
+          "Voice transcription",
+          reqAbort.signal
+        );
+
+        const anyInteraction = interaction as unknown as {
+          output_text?: string;
+          outputs?: Array<{ type?: string; text?: string }>;
+        };
+        const transcript = (
+          anyInteraction.output_text ||
+          anyInteraction.outputs?.find((o) => o.type === "text" && typeof o.text === "string")
+            ?.text ||
+          ""
+        ).trim();
+
+        safeLog("info", "transcribe_success", {
+          client: clientHash,
+          mimeType: validation.mimeType,
+          chars: transcript.length,
+        });
+        res.json({ transcript });
+      } catch (err) {
+        const { status, message, retryAfterSec } = formatGeminiError(err, "Audio transcription");
+        if (status === 429 && retryAfterSec) {
+          upstreamQuotaGuard.record("gemini-3.5-transcribe", retryAfterSec, message);
+        }
+        if (retryAfterSec) {
+          res.setHeader("Retry-After", String(retryAfterSec));
+        }
+        safeLog("error", "transcribe_error", { client: clientHash, status, retryAfterSec, message });
+        res.status(status).json({ error: message, ...(retryAfterSec ? { retryAfterSec } : {}) });
+      }
+    }
+  );
+
+  // Strict 128kb JSON payload limit for all remaining API routes
+  app.use(express.json({ limit: "128kb" }));
+  app.use(jsonSyntaxErrorHandler);
+
+  app.post("/api/quanta", originProtection, quantaLimiter, async (req, res) => {
+    const clientHash = hashClientId(getClientIp(req));
+    const validation = validateQuantaBody(req.body);
+    if (!validation.ok) {
+      res.status(400).json({ error: validation.error });
+      return;
+    }
+
+    const { message, history, stream, isRetry, requestId, context } = validation.data;
+    const fingerprint = `${message}|h=${history.length}|p=${context.currentPage || ""}|w=${
+      context.enableWebGrounding ? 1 : 0
+    }`;
+    const dupKey = duplicateGuard.makeKey(clientHash, "/api/quanta", fingerprint);
+    const acquired = duplicateGuard.acquire(dupKey, isRetry);
+    if (!acquired.ok) {
+      safeLog("warn", "quanta_duplicate_blocked", { client: clientHash, requestId });
+      res
+        .status(acquired.reason.includes("peak") ? 503 : 409)
+        .json({ error: acquired.reason });
+      return;
+    }
+
+    let succeeded = false;
+    let clientDisconnected = false;
+    const reqAbort = new AbortController();
+    res.on("close", () => {
+      if (!res.writableEnded) {
+        clientDisconnected = true;
+        reqAbort.abort(new Error("Client disconnected."));
+      }
+    });
+
+    const quotaScope = context.enableWebGrounding
+      ? "gemini-4-hydrogen:grounding"
+      : "gemini-4-hydrogen:corpus";
+    const activeCooldown = upstreamQuotaGuard.check(quotaScope);
+    if (activeCooldown.blocked) {
+      duplicateGuard.release(dupKey, false);
+      res.setHeader("Retry-After", String(activeCooldown.retryAfterSec));
+      safeLog("warn", "quanta_cooldown_active", {
+        client: clientHash,
+        requestId,
+        quotaScope,
+        retryAfterSec: activeCooldown.retryAfterSec,
+      });
+      res.status(429).json({
+        error: `${activeCooldown.message} (${activeCooldown.retryAfterSec}s remaining)`,
+        retryAfterSec: activeCooldown.retryAfterSec,
+      });
+      return;
+    }
+
     try {
-      const {
-        message,
-        history,
-        currentPage,
-        explorerContext,
-        phenomenaContext,
-        distanceContext,
-        journeyContext,
-      } = req.body || {};
-      if (typeof message !== "string" || !message.trim()) {
-        res.status(400).json({ error: "Please enter a question for QUANTA." });
+      const sourceMode = context.enableWebGrounding ? "corpus_plus_web" : "corpus_only";
+
+      if (stream) {
+        let sseStarted = false;
+        let emittedLen = 0;
+        let groundingSources: GroundingSource[] = [];
+
+        const writeSseEvent = (eventName: string, payload: unknown) => {
+          if (clientDisconnected || res.writableEnded) return;
+          if (!sseStarted) {
+            res.status(200);
+            res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+            res.setHeader("Cache-Control", "no-cache, no-transform");
+            res.setHeader("Connection", "keep-alive");
+            res.flushHeaders?.();
+            sseStarted = true;
+          }
+          res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+        };
+
+        try {
+          const result = await globalOrchestrator.executeWithFailover(
+            requestId,
+            "stream",
+            message,
+            history,
+            context,
+            (delta) => {
+              if (delta && !clientDisconnected) {
+                emittedLen += delta.length;
+                writeSseEvent("chunk", { text: delta });
+              }
+            },
+            {
+              signal: reqAbort.signal,
+              enableWebGrounding: context.enableWebGrounding,
+            }
+          );
+
+          if (result.switched) {
+            writeSseEvent("provider_switch", {
+              previousProvider: result.previousProvider || "Primary",
+              newProvider: result.response.providerMeta.providerName,
+              model: result.response.providerMeta.modelId,
+            });
+          }
+
+          if (clientDisconnected) {
+            safeLog("info", "quanta_stream_aborted", { client: clientHash, requestId });
+            return;
+          }
+
+          const { cleanText, followUps } = extractFollowUps(result.response.reply);
+          groundingSources = result.response.groundingSources || [];
+
+          succeeded = true;
+          safeLog("info", "quanta_stream_success", {
+            client: clientHash,
+            requestId,
+            provider: result.response.providerMeta.providerName,
+            model: result.response.providerMeta.modelId,
+            page: context.currentPage,
+            webGrounding: Boolean(context.enableWebGrounding),
+            sourcesCount: groundingSources.length,
+          });
+
+          writeSseEvent("done", {
+            reply: cleanText,
+            followUps,
+            groundingSources,
+            sourceMode,
+            providerMeta: result.response.providerMeta,
+            requestId,
+          });
+          res.end();
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          safeLog("error", "quanta_stream_error", { client: clientHash, requestId, error: errMsg });
+          if (sseStarted) {
+            writeSseEvent("error", { status: 500, error: errMsg });
+            res.end();
+          } else {
+            res.status(500).json({ error: errMsg });
+          }
+        }
         return;
       }
 
-      const trimmedMessage = message.trim().slice(0, 2000);
-      const safeHistory: ChatTurn[] = Array.isArray(history)
-        ? history
-            .filter(
-              (item): item is ChatTurn =>
-                item &&
-                (item.role === "user" || item.role === "model") &&
-                typeof item.text === "string" &&
-                item.text.trim().length > 0
-            )
-            .slice(-20)
-        : [];
-
-      const safeExplorerContext =
-        explorerContext && typeof explorerContext === "object"
-          ? {
-              selectedCraft:
-                typeof explorerContext.selectedCraft === "string"
-                  ? explorerContext.selectedCraft.slice(0, 24)
-                  : undefined,
-              selectedSubsystemId:
-                typeof explorerContext.selectedSubsystemId === "string"
-                  ? explorerContext.selectedSubsystemId.slice(0, 48)
-                  : null,
-              explorationMode:
-                typeof explorerContext.explorationMode === "string"
-                  ? explorerContext.explorationMode.slice(0, 24)
-                  : undefined,
-              comparedProbes: Array.isArray(explorerContext.comparedProbes)
-                ? ([
-                    String(explorerContext.comparedProbes[0] || "").slice(0, 12),
-                    String(explorerContext.comparedProbes[1] || "").slice(0, 12),
-                  ] as [string, string])
-                : undefined,
-            }
-          : undefined;
-
-      const safePhenomenaContext =
-        phenomenaContext && typeof phenomenaContext === "object"
-          ? {
-              activeModule:
-                typeof phenomenaContext.activeModule === "string"
-                  ? phenomenaContext.activeModule.slice(0, 16)
-                  : undefined,
-              moduleTitle:
-                typeof phenomenaContext.moduleTitle === "string"
-                  ? phenomenaContext.moduleTitle.slice(0, 80)
-                  : undefined,
-              parametersSummary:
-                typeof phenomenaContext.parametersSummary === "string"
-                  ? phenomenaContext.parametersSummary.slice(0, 220)
-                  : undefined,
-              derivedReadout:
-                typeof phenomenaContext.derivedReadout === "string"
-                  ? phenomenaContext.derivedReadout.slice(0, 220)
-                  : undefined,
-              audienceLevel:
-                typeof phenomenaContext.audienceLevel === "string"
-                  ? phenomenaContext.audienceLevel.slice(0, 20)
-                  : undefined,
-            }
-          : undefined;
-
-      const safeDistanceContext =
-        distanceContext && typeof distanceContext === "object"
-          ? {
-              selectedAnchorName:
-                typeof distanceContext.selectedAnchorName === "string"
-                  ? distanceContext.selectedAnchorName.slice(0, 80)
-                  : undefined,
-              viewScaleAu:
-                typeof distanceContext.viewScaleAu === "number" &&
-                Number.isFinite(distanceContext.viewScaleAu)
-                  ? distanceContext.viewScaleAu
-                  : undefined,
-              calcDistanceAu:
-                typeof distanceContext.calcDistanceAu === "number" &&
-                Number.isFinite(distanceContext.calcDistanceAu)
-                  ? distanceContext.calcDistanceAu
-                  : undefined,
-              benchmarkYears:
-                typeof distanceContext.benchmarkYears === "number" &&
-                Number.isFinite(distanceContext.benchmarkYears)
-                  ? distanceContext.benchmarkYears
-                  : undefined,
-              requiredSpeedKmS:
-                typeof distanceContext.requiredSpeedKmS === "number" &&
-                Number.isFinite(distanceContext.requiredSpeedKmS)
-                  ? distanceContext.requiredSpeedKmS
-                  : undefined,
-              hypotheticalVelocityKmS:
-                typeof distanceContext.hypotheticalVelocityKmS === "number" &&
-                Number.isFinite(distanceContext.hypotheticalVelocityKmS)
-                  ? distanceContext.hypotheticalVelocityKmS
-                  : undefined,
-              timelineYear:
-                typeof distanceContext.timelineYear === "number" &&
-                Number.isFinite(distanceContext.timelineYear)
-                  ? distanceContext.timelineYear
-                  : undefined,
-              timelineDistanceAu:
-                typeof distanceContext.timelineDistanceAu === "number" &&
-                Number.isFinite(distanceContext.timelineDistanceAu)
-                  ? distanceContext.timelineDistanceAu
-                  : undefined,
-            }
-          : undefined;
-
-      const safeJourneyContext =
-        journeyContext && typeof journeyContext === "object"
-          ? {
-              activeSceneNumber:
-                typeof journeyContext.activeSceneNumber === "number" &&
-                Number.isFinite(journeyContext.activeSceneNumber)
-                  ? journeyContext.activeSceneNumber
-                  : undefined,
-              sceneTitle:
-                typeof journeyContext.sceneTitle === "string"
-                  ? journeyContext.sceneTitle.slice(0, 100)
-                  : undefined,
-              currentTimeSec:
-                typeof journeyContext.currentTimeSec === "number" &&
-                Number.isFinite(journeyContext.currentTimeSec)
-                  ? journeyContext.currentTimeSec
-                  : undefined,
-              totalDurationSec:
-                typeof journeyContext.totalDurationSec === "number" &&
-                Number.isFinite(journeyContext.totalDurationSec)
-                  ? journeyContext.totalDurationSec
-                  : undefined,
-              selectedProbeId:
-                typeof journeyContext.selectedProbeId === "string"
-                  ? journeyContext.selectedProbeId.slice(0, 16)
-                  : null,
-            }
-          : undefined;
-
-      const ai = getGeminiClient();
-      const systemInstruction = buildQuantaSystemInstruction(
-        typeof currentPage === "string" ? currentPage : undefined,
-        safeExplorerContext,
-        safePhenomenaContext,
-        safeDistanceContext,
-        safeJourneyContext
+      // Unary JSON mode
+      const result = await globalOrchestrator.executeWithFailover(
+        requestId,
+        "generate",
+        message,
+        history,
+        context,
+        undefined,
+        {
+          signal: reqAbort.signal,
+          enableWebGrounding: context.enableWebGrounding,
+        }
       );
 
-      let reply = "";
-      const maxAttempts = 3;
-      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-        try {
-          const chat = ai.chats.create({
-            model: "gemini-4-hydrogen",
-            history: safeHistory.map((turn) => ({
-              role: turn.role,
-              parts: [{ text: turn.text.slice(0, 4000) }],
-            })),
-            config: {
-              systemInstruction,
-              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            },
-          });
+      const { cleanText, followUps } = extractFollowUps(result.response.reply);
+      const groundingSources = result.response.groundingSources || [];
 
-          const response = await chat.sendMessage({ message: trimmedMessage });
-          reply = (response.text ?? "").trim();
-          break;
-        } catch (err) {
-          if (attempt < maxAttempts && isTransientError(err)) {
-            await sleep(700 * attempt);
-            continue;
-          }
-          throw err;
-        }
-      }
+      succeeded = true;
+      safeLog("info", "quanta_success", {
+        client: clientHash,
+        requestId,
+        provider: result.response.providerMeta.providerName,
+        model: result.response.providerMeta.modelId,
+        page: context.currentPage,
+        webGrounding: Boolean(context.enableWebGrounding),
+        sourcesCount: groundingSources.length,
+      });
 
-      if (!reply) {
-        throw new Error("QUANTA received an empty response from the model. Please try again.");
-      }
-
-      res.json({ reply });
+      res.json({
+        reply: cleanText,
+        followUps,
+        groundingSources,
+        sourceMode,
+        providerMeta: result.response.providerMeta,
+        requestId,
+      });
     } catch (err) {
-      console.error("[/api/quanta error]", err);
-      const { status, message } = formatGeminiError(err, "QUANTA");
-      res.status(status).json({ error: message });
+      const errMsg = err instanceof Error ? err.message : String(err);
+      safeLog("error", "quanta_error", { client: clientHash, requestId, error: errMsg });
+      res.status(500).json({ error: errMsg });
+    } finally {
+      duplicateGuard.release(dupKey, succeeded);
     }
   });
 
-  // Audio transcription endpoint (gemini-3.5-transcribe via Interactions API)
-  app.post("/api/transcribe", async (req, res) => {
+  // QUANTA assistant answer narration TTS endpoint (gemini-3.8-flash-lite-tts)
+  app.post("/api/quanta/tts", originProtection, ttsLimiter, async (req, res) => {
+    const clientHash = hashClientId(getClientIp(req));
+    const reqAbort = new AbortController();
+    res.on("close", () => {
+      if (!res.writableEnded) reqAbort.abort();
+    });
     try {
-      const { audioBase64, mimeType } = req.body || {};
-      if (typeof audioBase64 !== "string" || audioBase64.length < 20) {
-        res.status(400).json({ error: "No audio recording payload provided." });
+      const validation = validateTtsBody(req.body);
+      if (!validation.ok) {
+        res.status(400).json({ error: validation.error });
         return;
       }
-      const cleanMime =
-        typeof mimeType === "string" && mimeType.startsWith("audio/")
-          ? mimeType.split(";")[0].trim()
-          : "audio/webm";
 
-      const ai = getGeminiBetaClient();
-      const interaction = await ai.interactions.create({
-        model: "gemini-3.5-transcribe",
-        input: [
-          { type: "audio", data: audioBase64, mime_type: cleanMime },
-          { type: "text", text: "Transcribe this audio accurately." },
-        ],
-      });
+      const spokenText = sanitizeTextForSpeech(validation.text);
+      if (!spokenText) {
+        res.status(400).json({ error: "No readable text available for speech synthesis." });
+        return;
+      }
 
-      const anyInteraction = interaction as unknown as {
-        output_text?: string;
-        outputs?: Array<{ type?: string; text?: string }>;
+      const cacheKey = spokenText.slice(0, 180);
+      const cached = quantaAudioCache.get(cacheKey);
+      if (cached) {
+        res.json(cached);
+        return;
+      }
+
+      const ttsCooldown = upstreamQuotaGuard.check("gemini-3.8-flash-lite-tts");
+      if (ttsCooldown.blocked) {
+        res.setHeader("Retry-After", String(ttsCooldown.retryAfterSec));
+        res.status(429).json({
+          error: ttsCooldown.message,
+          retryAfterSec: ttsCooldown.retryAfterSec,
+        });
+        return;
+      }
+
+      const ttsAi = getGeminiBetaClient();
+      const response = await withTimeout(
+        (signal) =>
+          ttsAi.models.generateContent({
+            model: "gemini-3.8-flash-lite-tts",
+            contents: [
+              {
+                role: "user",
+                parts: [
+                  {
+                    text: spokenText,
+                    speechMetadata: {
+                      style:
+                        "Clear, articulate scientific research assistant, calm natural pacing",
+                    },
+                  } as unknown as { text: string },
+                ],
+              },
+            ],
+            config: {
+              abortSignal: signal,
+              responseModalities: ["AUDIO"],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName: "Charon" },
+                },
+              },
+            },
+          }),
+        30_000,
+        "QUANTA speech synthesis",
+        reqAbort.signal
+      );
+
+      const inlineData = response.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+      if (!inlineData?.data) {
+        throw new Error("QUANTA TTS model returned an empty audio payload.");
+      }
+
+      const payload = {
+        audioBase64: inlineData.data,
+        mimeType: inlineData.mimeType || "audio/wav",
       };
-      const transcript = (
-        anyInteraction.output_text ||
-        anyInteraction.outputs?.find((o) => o.type === "text" && typeof o.text === "string")
-          ?.text ||
-        ""
-      ).trim();
-
-      res.json({ transcript });
+      quantaAudioCache.set(cacheKey, payload);
+      safeLog("info", "quanta_tts_success", { client: clientHash, chars: spokenText.length });
+      res.json(payload);
     } catch (err) {
-      console.error("[/api/transcribe error]", err);
-      const { status, message } = formatGeminiError(err, "Audio transcription");
-      res.status(status).json({ error: message });
+      const { status, message, retryAfterSec } = formatGeminiError(err, "QUANTA voice narration");
+      if (status === 429 && retryAfterSec) {
+        upstreamQuotaGuard.record("gemini-3.8-flash-lite-tts", retryAfterSec, message);
+      }
+      if (retryAfterSec) {
+        res.setHeader("Retry-After", String(retryAfterSec));
+      }
+      safeLog("error", "quanta_tts_error", { client: clientHash, status, retryAfterSec, message });
+      res.status(status).json({ error: message, ...(retryAfterSec ? { retryAfterSec } : {}) });
     }
   });
 
   // Documentary voice-over TTS endpoint (gemini-3.8-flash-lite-tts via Interactions API)
-  app.post("/api/documentary/tts", async (req, res) => {
+  app.post("/api/documentary/tts", originProtection, ttsLimiter, async (req, res) => {
+    const clientHash = hashClientId(getClientIp(req));
+    const reqAbort = new AbortController();
+    res.on("close", () => {
+      if (!res.writableEnded) reqAbort.abort();
+    });
     try {
-      const { sceneNumber, text } = req.body || {};
-      if (typeof text !== "string" || !text.trim()) {
-        res.status(400).json({ error: "Narration text is required for TTS synthesis." });
+      const validation = validateTtsBody(req.body);
+      if (!validation.ok) {
+        res.status(400).json({ error: validation.error });
         return;
       }
 
-      const trimmedText = text.trim().slice(0, 2500);
-      const cacheKey = `${Number(sceneNumber) || 0}:${trimmedText.slice(0, 120)}`;
+      const trimmedText = validation.text.slice(0, 2500);
+      const cacheKey = `${validation.sceneNumber}:${trimmedText.slice(0, 120)}`;
       const cached = ttsAudioCache.get(cacheKey);
       if (cached) {
         res.json(cached);
         return;
       }
 
+      const ttsCooldown = upstreamQuotaGuard.check("gemini-3.8-flash-lite-tts");
+      if (ttsCooldown.blocked) {
+        res.setHeader("Retry-After", String(ttsCooldown.retryAfterSec));
+        res.status(429).json({
+          error: ttsCooldown.message,
+          retryAfterSec: ttsCooldown.retryAfterSec,
+        });
+        return;
+      }
+
       const ai = getGeminiBetaClient();
-      const interaction = await ai.interactions.create({
-        model: "gemini-3.8-flash-lite-tts",
-        input: [
-          {
-            type: "text",
-            text: trimmedText,
-            annotations: [
-              {
-                type: "speech_metadata",
-                style: "Calm, authoritative aerospace documentary narrator, natural pacing",
+      const interaction = await withTimeout(
+        (signal) =>
+          ai.interactions.create(
+            {
+              model: "gemini-3.8-flash-lite-tts",
+              input: [
+                {
+                  type: "text",
+                  text: trimmedText,
+                  annotations: [
+                    {
+                      type: "speech_metadata",
+                      style: "Calm, authoritative aerospace documentary narrator, natural pacing",
+                    },
+                  ],
+                },
+              ],
+              response_format: { type: "audio" },
+              generation_config: {
+                speech_config: [{ language: "en-US", voice: "Charon" }],
               },
-            ],
-          },
-        ],
-        response_format: { type: "audio" },
-        generation_config: {
-          speech_config: [{ language: "en-US", voice: "Charon" }],
-        },
-      });
+            },
+            { signal }
+          ),
+        30_000,
+        "Documentary voice-over",
+        reqAbort.signal
+      );
 
       const anyInteraction = interaction as unknown as {
         output_audio?: { data?: string; mime_type?: string };
@@ -407,47 +783,61 @@ async function startServer() {
         audioBase64: audioOutput.data,
         mimeType: audioOutput.mime_type || "audio/wav",
       };
-      if (ttsAudioCache.size >= 24) {
-        const firstKey = ttsAudioCache.keys().next().value;
-        if (firstKey) ttsAudioCache.delete(firstKey);
-      }
       ttsAudioCache.set(cacheKey, payload);
+      safeLog("info", "documentary_tts_success", {
+        client: clientHash,
+        scene: validation.sceneNumber,
+      });
       res.json(payload);
     } catch (err) {
-      console.error("[/api/documentary/tts error]", err);
-      const { status, message } = formatGeminiError(err, "Documentary voice-over");
-      res.status(status).json({ error: message });
+      const { status, message, retryAfterSec } = formatGeminiError(err, "Documentary voice-over");
+      if (status === 429 && retryAfterSec) {
+        upstreamQuotaGuard.record("gemini-3.8-flash-lite-tts", retryAfterSec, message);
+      }
+      if (retryAfterSec) {
+        res.setHeader("Retry-After", String(retryAfterSec));
+      }
+      safeLog("error", "documentary_tts_error", { client: clientHash, status, retryAfterSec, message });
+      res.status(status).json({ error: message, ...(retryAfterSec ? { retryAfterSec } : {}) });
     }
   });
 
   // On-demand documentary video clip generation (gemini-omni-1.2-flash via Interactions API)
-  app.post("/api/documentary/generate-video", async (req, res) => {
+  app.post("/api/documentary/generate-video", originProtection, videoLimiter, async (req, res) => {
+    const clientHash = hashClientId(getClientIp(req));
+    const reqAbort = new AbortController();
+    res.on("close", () => {
+      if (!res.writableEnded) reqAbort.abort();
+    });
     try {
-      const { prompt, aspectRatio } = req.body || {};
-      if (typeof prompt !== "string" || !prompt.trim()) {
-        res.status(400).json({ error: "A visual prompt is required to generate a video clip." });
+      const validation = validateVideoBody(req.body);
+      if (!validation.ok) {
+        res.status(400).json({ error: validation.error });
         return;
       }
 
-      const trimmedPrompt = prompt.trim().slice(0, 2000);
-      const safeAspect = aspectRatio === "9:16" ? "9:16" : "16:9";
-
       const ai = getGeminiBetaClient();
-      const interaction = await ai.interactions.create(
-        {
-          model: "gemini-omni-1.2-flash",
-          input: trimmedPrompt,
-          background: false,
-          store: false,
-          stream: false,
-          response_format: {
-            type: "video",
-            aspect_ratio: safeAspect,
-            duration: "8s",
-            resolution: "720p",
-          },
-        },
-        { timeout: 300000 }
+      const interaction = await withTimeout(
+        (signal) =>
+          ai.interactions.create(
+            {
+              model: "gemini-omni-1.2-flash",
+              input: validation.prompt,
+              background: false,
+              store: false,
+              stream: false,
+              response_format: {
+                type: "video",
+                aspect_ratio: validation.aspectRatio,
+                duration: "8s",
+                resolution: "720p",
+              },
+            },
+            { timeout: 300000, signal }
+          ),
+        300_000,
+        "Video generation",
+        reqAbort.signal
       );
 
       const anyInteraction = interaction as unknown as {
@@ -462,13 +852,16 @@ async function startServer() {
         throw new Error("Video model did not return a rendered video payload.");
       }
 
+      safeLog("info", "documentary_video_success", {
+        client: clientHash,
+        aspectRatio: validation.aspectRatio,
+      });
       res.json({
         videoBase64: videoOutput.data,
         mimeType: videoOutput.mime_type || "video/mp4",
-        aspectRatio: safeAspect,
+        aspectRatio: validation.aspectRatio,
       });
     } catch (err) {
-      console.error("[/api/documentary/generate-video error]", err);
       const raw = err instanceof Error ? err.message : String(err);
       if (
         raw.toLowerCase().includes("billing") ||
@@ -477,6 +870,7 @@ async function startServer() {
         raw.includes("PERMISSION_DENIED") ||
         raw.includes("402")
       ) {
+        safeLog("warn", "documentary_video_billing_required", { client: clientHash });
         res.status(403).json({
           error:
             "gemini-omni-1.2-flash video generation requires a paid Gemini API key with billing enabled. The real-time 9-scene 3D documentary player remains fully functional without a paid key.",
@@ -484,6 +878,7 @@ async function startServer() {
         return;
       }
       const { status, message } = formatGeminiError(err, "Video generation");
+      safeLog("error", "documentary_video_error", { client: clientHash, status, message });
       res.status(status).json({ error: message });
     }
   });
@@ -586,8 +981,6 @@ async function startServer() {
       return;
     }
 
-    // In dev mode, serve a self-contained Service Worker that clears old caches
-    // and satisfies PWA installability without importing production-only workbox chunks.
     const devSw = `
 const DEV_CACHE = 'super-voyager-dev-v3';
 const PRECACHE_ASSETS = [
@@ -697,7 +1090,10 @@ self.addEventListener('fetch', (event) => {
             res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
             res.setHeader("Pragma", "no-cache");
             res.setHeader("Expires", "0");
-          } else if (filePath.includes(`${path.sep}assets${path.sep}`) && !filePath.includes("aistudio")) {
+          } else if (
+            filePath.includes(`${path.sep}assets${path.sep}`) &&
+            !filePath.includes("aistudio")
+          ) {
             res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
           } else {
             res.setHeader("Cache-Control", "public, max-age=3600, must-revalidate");

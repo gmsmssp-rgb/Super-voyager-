@@ -32,6 +32,7 @@ import type {
   ExplorerContextState,
   JourneyContextState,
   PageId,
+  PayloadContextState,
   PhenomenaContextState,
 } from './types/mission';
 
@@ -60,6 +61,9 @@ export default function App() {
     undefined
   );
   const [journeyContext, setJourneyContext] = useState<JourneyContextState | undefined>(
+    undefined
+  );
+  const [payloadContext, setPayloadContext] = useState<PayloadContextState | undefined>(
     undefined
   );
   const [pendingPrompt, setPendingPrompt] = useState<{ id: number; text: string } | null>(null);
@@ -127,6 +131,11 @@ export default function App() {
     setPendingPrompt({ id: Date.now(), text: prompt });
   };
 
+  const handleAskQuantaFromPayload = (prompt: string, ctx: PayloadContextState) => {
+    setPayloadContext(ctx);
+    setPendingPrompt({ id: Date.now(), text: prompt });
+  };
+
   const renderPage = () => {
     switch (activePage) {
       case 'home':
@@ -170,7 +179,13 @@ export default function App() {
           />
         );
       case 'payload':
-        return <ScientificPayloadPage onNavigate={handleNavigate} />;
+        return (
+          <ScientificPayloadPage
+            onNavigate={handleNavigate}
+            onUpdateContext={setPayloadContext}
+            onAskQuanta={handleAskQuantaFromPayload}
+          />
+        );
       case 'trajectory':
         return <TrajectoryPropulsionPage onNavigate={handleNavigate} />;
       case 'operations':
@@ -204,6 +219,7 @@ export default function App() {
         phenomenaContext={phenomenaContext}
         distanceContext={distanceContext}
         journeyContext={journeyContext}
+        payloadContext={payloadContext}
         pendingPrompt={pendingPrompt}
         isOpen={quantaOpen}
         onToggleOpen={setQuantaOpen}

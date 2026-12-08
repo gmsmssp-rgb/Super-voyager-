@@ -101,6 +101,13 @@ export const MissionExplorer3DPage: React.FC<MissionExplorer3DPageProps> = ({
     };
   }, []);
 
+  const activeInstrument = useMemo(
+    () =>
+      INSTRUMENT_EXPLORER_ENTRIES.find((i) => i.id === selectedInstrumentId) ||
+      INSTRUMENT_EXPLORER_ENTRIES[0],
+    [selectedInstrumentId]
+  );
+
   // Keep parent App & QUANTA synchronized with current 3D state
   useEffect(() => {
     onUpdateContext({
@@ -108,8 +115,19 @@ export const MissionExplorer3DPage: React.FC<MissionExplorer3DPageProps> = ({
       selectedSubsystemId,
       explorationMode: mode,
       comparedProbes: [compareProbeA, compareProbeB],
+      selectedInstrumentId: activeInstrument.id,
+      selectedInstrumentName: activeInstrument.name,
     });
-  }, [selectedCraft, selectedSubsystemId, mode, compareProbeA, compareProbeB, onUpdateContext]);
+  }, [
+    selectedCraft,
+    selectedSubsystemId,
+    mode,
+    compareProbeA,
+    compareProbeB,
+    activeInstrument.id,
+    activeInstrument.name,
+    onUpdateContext,
+  ]);
 
   const activeProbeSpec = useMemo(
     () => PROBE_FLEET.find((p) => p.id === selectedCraft) || null,
@@ -193,6 +211,8 @@ export const MissionExplorer3DPage: React.FC<MissionExplorer3DPageProps> = ({
     selectedSubsystemId,
     explorationMode: mode,
     comparedProbes: [compareProbeA, compareProbeB],
+    selectedInstrumentId: activeInstrument.id,
+    selectedInstrumentName: activeInstrument.name,
   };
 
   const askQuantaSelection = () => {
@@ -212,10 +232,6 @@ export const MissionExplorer3DPage: React.FC<MissionExplorer3DPageProps> = ({
       currentContext
     );
   };
-
-  const activeInstrument =
-    INSTRUMENT_EXPLORER_ENTRIES.find((i) => i.id === selectedInstrumentId) ||
-    INSTRUMENT_EXPLORER_ENTRIES[0];
 
   return (
     <div className="flex flex-col bg-[#040B14] text-white">

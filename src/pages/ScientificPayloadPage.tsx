@@ -1,19 +1,43 @@
-import React, { useState } from 'react';
-import { AlertTriangle, Cpu, Layers, Radio } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { AlertTriangle, Cpu, Layers, MessageSquare, Radio } from 'lucide-react';
 import { PageHeader } from '../components/PageHeader';
 import { PayloadMassPowerChart } from '../components/ConceptualVisuals';
 import { PAYLOAD_BUDGET_SUMMARY, SCIENTIFIC_DOMAINS } from '../data/missionData';
-import type { DomainId, PageId } from '../types/mission';
+import type { DomainId, PageId, PayloadContextState } from '../types/mission';
 
 interface ScientificPayloadPageProps {
   onNavigate: (page: PageId) => void;
+  onUpdateContext?: (ctx: PayloadContextState) => void;
+  onAskQuanta?: (prompt: string, ctx: PayloadContextState) => void;
 }
 
 const DOMAIN_ORDER: DomainId[] = ['TP', 'MAG', 'EPCR', 'DUST', 'NA', 'PW'];
 
-export const ScientificPayloadPage: React.FC<ScientificPayloadPageProps> = ({ onNavigate }) => {
+export const ScientificPayloadPage: React.FC<ScientificPayloadPageProps> = ({
+  onNavigate,
+  onUpdateContext,
+  onAskQuanta,
+}) => {
   const [selectedDomain, setSelectedDomain] = useState<DomainId>('TP');
   const dom = SCIENTIFIC_DOMAINS[selectedDomain];
+
+  const payloadContext = useMemo<PayloadContextState>(
+    () => ({
+      selectedDomainId: dom.id,
+      domainCode: dom.code,
+      domainName: dom.name,
+      assignedProbes: dom.probes,
+      scientificPurpose: dom.scientificPurpose,
+      candidateInstruments: dom.candidateInstruments,
+      massAllocation: dom.preliminaryMassKg,
+      powerAllocation: dom.preliminaryPowerW,
+    }),
+    [dom]
+  );
+
+  useEffect(() => {
+    onUpdateContext?.(payloadContext);
+  }, [payloadContext, onUpdateContext]);
 
   return (
     <div>
@@ -62,16 +86,31 @@ export const ScientificPayloadPage: React.FC<ScientificPayloadPageProps> = ({ on
 
           {/* 8 Structured Subsections for Active Domain */}
           <div className="mt-8 border-t border-[#55C8F2]/20 pt-6">
-            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <div>
                 <div className="font-mono text-xs text-[#55C8F2]">{dom.code}</div>
                 <h2 className="font-display text-2xl font-bold text-white sm:text-3xl">
                   {dom.name}
                 </h2>
+                <div className="mt-1 font-mono text-xs text-[#FF9933]">
+                  Assigned Probes: {dom.probes.join(', ')} (3× Fleet Redundancy)
+                </div>
               </div>
-              <div className="font-mono text-xs text-[#FF9933]">
-                Assigned Probes: {dom.probes.join(', ')} (3× Fleet Redundancy)
-              </div>
+              {onAskQuanta && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onAskQuanta(
+                      `Explain the ${dom.name} (${dom.code}) scientific payload domain, its candidate instruments (${dom.candidateInstruments.join('; ')}), mass/power budget (${dom.preliminaryMassKg} / ${dom.preliminaryPowerW}), and measurement challenges.`,
+                      payloadContext
+                    )
+                  }
+                  className="inline-flex min-h-[44px] items-center justify-center gap-2 border border-[#FF9933]/65 bg-[#071525] px-4 py-2 font-mono text-xs text-[#FF9933] transition-colors hover:bg-[#FF9933] hover:text-[#071525]"
+                >
+                  <MessageSquare className="h-4 w-4" />
+                  <span>Ask QUANTA About {dom.shortName}</span>
+                </button>
+              )}
             </div>
 
             <div className="mt-6 grid grid-cols-1 gap-5 md:grid-cols-2">

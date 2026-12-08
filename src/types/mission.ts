@@ -74,6 +74,8 @@ export interface ExplorerContextState {
   selectedSubsystemId: string | null;
   explorationMode: ExplorerMode;
   comparedProbes?: [string, string];
+  selectedInstrumentId?: string;
+  selectedInstrumentName?: string;
 }
 
 export type PhenomenonModuleId = 'TP' | 'MAG' | 'EPCR' | 'DUST' | 'NA' | 'PW';
@@ -103,6 +105,19 @@ export interface JourneyContextState {
   currentTimeSec: number;
   totalDurationSec: number;
   selectedProbeId: string | null;
+  isPlaying?: boolean;
+  playbackRate?: number;
+}
+
+export interface PayloadContextState {
+  selectedDomainId: DomainId;
+  domainCode: string;
+  domainName: string;
+  assignedProbes: string[];
+  scientificPurpose: string;
+  candidateInstruments: string[];
+  massAllocation: string;
+  powerAllocation: string;
 }
 
 export interface NavItem {

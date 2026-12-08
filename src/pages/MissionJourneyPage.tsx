@@ -14,6 +14,7 @@ import {
   AlertTriangle,
   Sparkles,
   Clock,
+  Send,
 } from 'lucide-react';
 import { DocumentaryCinemaStage } from '../components/journey/DocumentaryCinemaStage';
 import { VoiceInputButton } from '../components/VoiceInputButton';
@@ -59,6 +60,7 @@ export const MissionJourneyPage: React.FC<MissionJourneyPageProps> = ({
   const [selectedProbeId, setSelectedProbeId] = useState<string>('P-01');
   const [activeTab, setActiveTab] = useState<JourneyTab>('timeline');
   const [voiceFeedbackErr, setVoiceFeedbackErr] = useState<string | null>(null);
+  const [voiceDraft, setVoiceDraft] = useState('');
   const [copiedSceneNum, setCopiedSceneNum] = useState<number | null>(null);
 
   // On-demand Video Clip Studio state (gemini-omni-1.2-flash)
@@ -97,8 +99,17 @@ export const MissionJourneyPage: React.FC<MissionJourneyPageProps> = ({
       currentTimeSec,
       totalDurationSec: DOCUMENTARY_TOTAL_DURATION_SEC,
       selectedProbeId,
+      isPlaying,
+      playbackRate,
     }),
-    [activeScene.sceneNumber, activeScene.title, currentTimeSec, selectedProbeId]
+    [
+      activeScene.sceneNumber,
+      activeScene.title,
+      currentTimeSec,
+      selectedProbeId,
+      isPlaying,
+      playbackRate,
+    ]
   );
 
   useEffect(() => {
@@ -441,15 +452,15 @@ export const MissionJourneyPage: React.FC<MissionJourneyPageProps> = ({
                 <VoiceInputButton
                   onTranscript={(transcript) => {
                     setVoiceFeedbackErr(null);
-                    onAskQuanta(transcript, journeyContext);
+                    setVoiceDraft((prev) => (prev ? `${prev} ${transcript}` : transcript));
                   }}
                   onError={(err) => setVoiceFeedbackErr(err)}
-                  label="Ask by Voice"
+                  label="Speak Question"
                 />
               </div>
 
               <p className="mt-2 text-xs leading-relaxed text-[#B8C6D5]">
-                Speak a question with your microphone or choose a scene prompt to ask QUANTA with live chapter context ({activeScene.title}).
+                Speak with your microphone or type below to review and edit your question before asking QUANTA with live scene context ({activeScene.title}).
               </p>
 
               {voiceFeedbackErr && (
@@ -457,6 +468,48 @@ export const MissionJourneyPage: React.FC<MissionJourneyPageProps> = ({
                   {voiceFeedbackErr}
                 </div>
               )}
+
+              <div className="mt-3 space-y-2 border border-[#55C8F2]/25 bg-[#071525] p-2.5">
+                <label htmlFor="journey-voice-draft" className="sr-only">
+                  Review or edit your question for QUANTA
+                </label>
+                <textarea
+                  id="journey-voice-draft"
+                  rows={2}
+                  value={voiceDraft}
+                  onChange={(e) => setVoiceDraft(e.target.value)}
+                  placeholder="Transcribed voice text appears here for review/editing, or type your scene question..."
+                  maxLength={2000}
+                  className="w-full resize-none border border-[#55C8F2]/20 bg-[#0A1B2E] p-2 text-xs text-white placeholder-[#B8C6D5]/55 focus:border-[#55C8F2] focus:outline-none"
+                />
+                <div className="flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setVoiceDraft('');
+                      setVoiceFeedbackErr(null);
+                    }}
+                    disabled={!voiceDraft}
+                    className="border border-[#55C8F2]/20 px-2.5 py-1 font-mono text-[10px] text-[#B8C6D5] hover:border-[#55C8F2] hover:text-white disabled:opacity-40"
+                  >
+                    Clear
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const trimmed = voiceDraft.trim();
+                      if (!trimmed) return;
+                      onAskQuanta(trimmed, journeyContext);
+                      setVoiceDraft('');
+                    }}
+                    disabled={!voiceDraft.trim()}
+                    className="inline-flex min-h-[34px] items-center gap-1.5 border border-[#55C8F2] bg-[#55C8F2] px-3 py-1 font-mono text-[11px] font-bold uppercase tracking-wider text-[#071525] transition-colors hover:bg-white disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Send className="h-3 w-3" />
+                    <span>Ask QUANTA</span>
+                  </button>
+                </div>
+              </div>
 
               <div className="mt-3 grid gap-2 sm:grid-cols-2">
                 {QUICK_JOURNEY_QUESTIONS.map((q) => (

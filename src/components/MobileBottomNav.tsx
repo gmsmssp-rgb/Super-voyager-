@@ -53,7 +53,7 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
           className="flex flex-col items-center justify-center p-2 rounded-xl text-cyan-300 bg-gradient-to-tr from-cyan-600/30 to-blue-600/30 border border-cyan-400/40 hover:bg-cyan-500/30 transition min-h-[44px] min-w-[44px]"
           title="Open Quanta AI Assistant"
         >
-          <Bot className="w-5 h-5 mb-1 text-cyan-300 animate-pulse" />
+          <Bot className="w-5 h-5 mb-1 text-cyan-300" />
           <span className="text-[10px] font-bold tracking-wide text-cyan-300">Quanta</span>
         </button>
       </div>
