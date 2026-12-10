@@ -19,31 +19,30 @@ This deployment readiness report outlines the controlled deployment configuratio
 
 ---
 
-### 3. Secondary Provider Resilience & Mistral Activation (RC3)
-- **Mistral AI (`mistral-small-latest`):** The adapter supports dual credential injection:
-  1. Environment variable: `MISTRAL_API_KEY`
-  2. Cloud Run Secret Manager volume mount: `/etc/secrets/mistral-api-key`
-- **Secret Manager Provisioning Requirement:**
+### 3. Secondary Provider Resilience & Mistral Activation (RC4)
+- **Runtime Service Account Audited:** `ais-sandbox@ais-asia-east1-89c241c9e7bb4db.iam.gserviceaccount.com` (Project `1021369568526`).
+- **Secret Manager Provisioning & IAM Least-Privilege Requirement:**
   - Project ID: `ais-asia-east1-89c241c9e7bb4db`
-  - Enable Secret Manager API: `gcloud services enable secretmanager.googleapis.com`
-  - Create secret: `gcloud secrets create mistral-api-key --replication-policy="automatic"`
-  - Add version: `gcloud secrets versions add mistral-api-key --data-file=-`
-  - Bind accessor IAM: `gcloud secrets add-iam-policy-binding mistral-api-key --member="serviceAccount:..." --role="roles/secretmanager.secretAccessor"`
+  - Enable Secret Manager API: `gcloud services enable secretmanager.googleapis.com --project=ais-asia-east1-89c241c9e7bb4db`
+  - Create secret: `gcloud secrets create mistral-api-key --replication-policy="automatic" --project=ais-asia-east1-89c241c9e7bb4db`
+  - Add version: `echo -n "$MISTRAL_API_KEY" | gcloud secrets versions add mistral-api-key --data-file=- --project=ais-asia-east1-89c241c9e7bb4db`
+  - Bind accessor IAM: `gcloud secrets add-iam-policy-binding mistral-api-key --member="serviceAccount:ais-sandbox@ais-asia-east1-89c241c9e7bb4db.iam.gserviceaccount.com" --role="roles/secretmanager.secretAccessor" --project=ais-asia-east1-89c241c9e7bb4db`
   - Mount to Cloud Run staging: `--update-secrets=MISTRAL_API_KEY=mistral-api-key:latest` (or volume mount `/etc/secrets/mistral-api-key`)
+- **Dual Secret Ingestion:** The backend dynamically checks `process.env.MISTRAL_API_KEY` and `/etc/secrets/mistral-api-key`, allowing zero-downtime secret rotation without requiring a server reboot.
 
 ---
 
 ### 4. Rollback Instructions & Revision Identifiers
-- **Current Staging Revision:** `super-voyager-v2.0-rc3`
-- **Previous Staging Revision (Rollback target):** `super-voyager-v2.0-rc2`
+- **Current Staging Revision:** `super-voyager-v2.0-rc4`
+- **Previous Staging Revisions (Rollback targets):** `super-voyager-v2.0-rc3`, `super-voyager-v2.0-rc2`
 - **Stable Production Revision (Untouched):** `super-voyager-v1.x`
 - **Rollback Procedure:** 
   1. Open Google Cloud Console $\rightarrow$ Cloud Run $\rightarrow$ `super-voyager`.
   2. Select **Revisions**.
-  3. Choose the previous revision (`super-voyager-v2.0-rc2` for staging, or `super-voyager-v1.x` for production).
+  3. Choose the previous revision (`super-voyager-v2.0-rc3` or `super-voyager-v2.0-rc2` for staging, or `super-voyager-v1.x` for production).
   4. Click **Manage Traffic** and route 100% of traffic back to the target revision.
 
 ---
 
 ### Deployment Readiness Verdict
-The application is fully compiled, typechecked, and verified via the 14-point test suite. Revision `super-voyager-v2.0-rc3` is staged with zero production impact. **Awaiting approval before any production promotion.**
+The application is fully compiled, typechecked, and verified via the 26-point test suite (`orchestrator.test.ts`, `mistral_connectivity.test.ts`, `rc4_resilience.test.ts`). Client production assets contain zero credentials. Revision `super-voyager-v2.0-rc4` is staged with zero production impact. **Awaiting approval before any production promotion.**
