@@ -419,6 +419,59 @@ async function startServer() {
     }
   );
 
+  // Dynamic Sitemap and Robots.txt handlers to match request host and avoid GSC domain mismatch / no referring sitemap errors
+  const sitemapHandler = (req: Request, res: Response) => {
+    const baseUrl = process.env.APP_URL?.trim() || `${req.protocol}://${req.get("host")}`;
+    const cleanBase = baseUrl.replace(/\/+$/, "");
+    const today = new Date().toISOString().split("T")[0];
+
+    const routes = [
+      "",
+      "/overview",
+      "/motivation",
+      "/journey",
+      "/architecture",
+      "/explorer",
+      "/phenomena",
+      "/distance",
+      "/payload",
+      "/trajectory",
+      "/operations",
+      "/communications",
+      "/cost",
+      "/roadmap",
+      "/risk",
+      "/documentation",
+      "/about",
+    ];
+
+    let xml = `<?xml version="1.0" encoding="UTF-8"?>\n`;
+    xml += `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n`;
+    for (const route of routes) {
+      xml += `  <url>\n`;
+      xml += `    <loc>${cleanBase}${route}</loc>\n`;
+      xml += `    <lastmod>${today}</lastmod>\n`;
+      xml += `  </url>\n`;
+    }
+    xml += `</urlset>\n`;
+
+    res.setHeader("Content-Type", "application/xml; charset=utf-8");
+    res.setHeader("Cache-Control", "public, max-age=86400");
+    res.send(xml);
+  };
+
+  app.get("/sitemap.xml", sitemapHandler);
+  app.get("/super-voyager-sitemap.xml", sitemapHandler);
+
+  app.get("/robots.txt", (req: Request, res: Response) => {
+    const baseUrl = process.env.APP_URL?.trim() || `${req.protocol}://${req.get("host")}`;
+    const cleanBase = baseUrl.replace(/\/+$/, "");
+    const txt = `User-agent: *\nAllow: /\n\nSitemap: ${cleanBase}/super-voyager-sitemap.xml\n`;
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.setHeader("Cache-Control", "public, max-age=86400");
+    res.send(txt);
+  });
+
   // Strict 128kb JSON payload limit for all remaining API routes
   app.use(express.json({ limit: "128kb" }));
   app.use(jsonSyntaxErrorHandler);

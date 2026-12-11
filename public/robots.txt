@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://super-voyager-sv001-mss-ssrl.ai.studio/super-voyager-sitemap.xml
+Sitemap: /super-voyager-sitemap.xml
